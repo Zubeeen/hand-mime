@@ -41,10 +41,19 @@ Power path: supply + → INA219 Vin+ → Vin− → servo + rail; supply − →
 STM32CubeIDE project. The configuration lives in `handmime_blink.ioc`. My code is in `Core/Src/main.c` and the RX hook in `USB_DEVICE/App/usbd_cdc_if.c`.
 
 - **Servo control.** Each finger has a target from 0 % (open) to 100 % (closed), mapped through a per-finger calibration table (`CAL_OPEN` / `CAL_CLOSED`, in µs; the thumb runs in reverse). A 20 ms control tick moves each servo at most 150 µs toward its target, which smooths jumpy tracking data.
-- **PC link.** The USB CDC receive callback pushes bytes into a 256-byte ring buffer. The main loop drains it through a state-machine parser. If no valid packet arrives for 500 ms, the firmware reports "link lost" and holds position.
+- **PC link.** The USB CDC receive callback (an interrupt) puts each byte into the FreeRTOS queue `rxQueue` with a zero timeout. `commsTask` blocks on that queue and runs the bytes through a state-machine parser. If no valid packet arrives for 500 ms, the firmware reports "link lost" and holds position.
 - **Current sensing.** The INA219 sits at 0x40 with CONFIG 0x1DDF and CALIB 4096, giving 0.1 mA/bit. It is read every 50 ms.
 - **Grip detection.** When the fingers have settled and the current stays more than 150 mA above the learned idle level for 100 ms, the firmware probes each finger that is at least 30 % closed. It backs that finger off 8 % and waits 300 ms. If the current drops by 40 mA or more, that finger was pushing on something, so its position is held there. A finger is released once its target opens more than 10 % past the hold point. Grip logic is skipped while the servo bus is below 4 V (supply off) and for 1.5 s after power-up.
-- **Loop.** Everything is non-blocking and timed with `HAL_GetTick()`.
+- **FreeRTOS (CMSIS-RTOS v2).** The firmware runs as four tasks. SysTick belongs to the kernel, so the HAL timebase moved to TIM6.
+
+| Task | Priority | Period | Job |
+|---|---|---|---|
+| `controlTask` | AboveNormal | 20 ms (`osDelayUntil`) | Servo smoothing and grip detection. Owns the grip state |
+| `sensorTask` | Normal | 50 ms | INA219 reads over I2C |
+| `commsTask` | Normal | on data | Starts USB, parses packets and keys, link-lost check, status LED |
+| `statsTask` | BelowNormal | 1 s | Status printout |
+
+All USB printing goes through `say()`, which takes `printMutex` (20 ms timeout) and skips output while the USB isn't enumerated. The `g` key only sets a request flag. `controlTask` performs the toggle, so grip state has a single writer.
 
 ### Packet format
 
@@ -66,9 +75,9 @@ Finger values range from 0 to 100. The checksum is the sum of the five finger by
 
 ### Building and flashing
 
-1. Open `handmime_blink.ioc` in STM32CubeMX and click **GENERATE CODE**. This recreates `Drivers/` and `Middlewares/`, which aren't checked in.
+1. Open `handmime_blink.ioc` in STM32CubeMX and click **GENERATE CODE**. This recreates `Drivers/` and `Middlewares/` (HAL, USB device library and the FreeRTOS kernel), which aren't checked in.
 2. Import the folder into STM32CubeIDE (File → Import → Existing Projects into Workspace) and build.
-3. The Feather has no debugger, so flash it over USB DFU. Jumper **B0 to 3.3 V**, press Reset, and program `Debug/handmime_blink.elf` with STM32CubeProgrammer (USB). Then pull the jumper and press Reset again.
+3. The Feather has no debugger, so flash it over USB DFU. Jumper **B0 to 3.3 V**, press Reset, and program `Debug/handmime_blink.elf` with STM32CubeProgrammer (USB). Then pull the jumper and press Reset again. If the red LED stays dark afterwards, the board is still in the bootloader.
 
 ## Host (`host/`)
 
@@ -92,6 +101,8 @@ Only one program can hold the serial port at a time, so close any `screen` or `m
 
 ## Next
 
-- FreeRTOS tasks for comms, control and current monitoring
-- Soldered servo board with screw terminals and proper power traces
+- Find the finger still pushing at its open stop (open ≈ 205 mA vs closed ≈ 132 mA)
+- Run the vision side on a Jetson Orin Nano Super so the hand works without a laptop
+- Soldered perfboard servo board with screw terminals and proper power wiring
+- Watchdog and stack-usage monitoring for the RTOS tasks
 - Demo video
