@@ -174,6 +174,21 @@ static volatile uint8_t grip_toggle_req = 0;  // 'g' pressed: control task does 
 #define STATS_MS          1000
 
 extern USBD_HandleTypeDef hUsbDeviceFS;   // to check the USB is connected before printing
+
+// ===================== Serial bridge mode =====================
+// BRIDGE_MODE 1: the Feather becomes a USB <-> serial adapter (USB-to-TTL cable).
+//   Mac USB  <->  Feather  <->  USART3 (TX pin = PB10, RX pin = PB11)  <->  Jetson debug UART
+//   All the normal hand messages are switched off so only the Jetson's text comes through.
+// BRIDGE_MODE 0: normal hand-mime firmware (default).
+#define BRIDGE_MODE   0
+#define BRIDGE_BAUD   115200        // Jetson debug console speed
+#define BR_RX_SIZE    4096          // bytes from the Jetson waiting to go to the Mac
+#define BR_TX_SIZE    256           // bytes from the Mac waiting to go to the Jetson
+static volatile uint8_t  br_rx[BR_RX_SIZE];
+static volatile uint16_t br_rx_head = 0, br_rx_tail = 0;   // ISR writes head, task reads tail
+static volatile uint8_t  br_tx[BR_TX_SIZE];
+static volatile uint16_t br_tx_head = 0, br_tx_tail = 0;   // USB ISR writes head, UART ISR reads tail
+static volatile uint32_t br_drops = 0;                     // bytes lost because a buffer was full
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -224,6 +239,9 @@ static uint16_t pct_to_us(uint8_t i, uint8_t pct)
 //  never stuck for long waiting to print.)
 static void say(const char *s)
 {
+#if BRIDGE_MODE
+  (void)s; return;   // bridge mode: only the Jetson's text goes to the Mac
+#endif
   if (hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED) return;   // nobody listening yet
   if (osMutexAcquire(printMutexHandle, 20) != osOK) return;
   for (int tries = 0; tries < 20; tries++) {
@@ -393,6 +411,99 @@ static void grip_update(uint32_t now)
   }
 }
 
+#if BRIDGE_MODE
+// ===================== Serial bridge (USART3, register level) =====================
+// Set up USART3 by writing its registers directly (no CubeMX needed for this).
+static void bridge_uart_init(void)
+{
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_USART3_CLK_ENABLE();
+
+  // PB10 = TX, PB11 = RX, both in "alternate function 7" = USART3
+  GPIO_InitTypeDef g = {0};
+  g.Pin       = GPIO_PIN_10 | GPIO_PIN_11;
+  g.Mode      = GPIO_MODE_AF_PP;
+  g.Pull      = GPIO_PULLUP;               // idle-high line, keeps RX quiet when unplugged
+  g.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+  g.Alternate = GPIO_AF7_USART3;
+  HAL_GPIO_Init(GPIOB, &g);
+
+  USART3->CR1 = 0;                          // off while configuring
+  USART3->CR2 = 0;                          // 1 stop bit
+  USART3->CR3 = 0;                          // no flow control
+  // Baud rate register = clock / baud (APB1 = 42 MHz -> 365 -> 115068 baud, 0.1% off)
+  USART3->BRR = (uint16_t)((HAL_RCC_GetPCLK1Freq() + BRIDGE_BAUD / 2) / BRIDGE_BAUD);
+  // Enable transmitter, receiver, "byte received" interrupt, then the USART itself
+  USART3->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_RXNEIE | USART_CR1_UE;
+
+  HAL_NVIC_SetPriority(USART3_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(USART3_IRQn);
+}
+
+// USART3 interrupt: runs every time a byte arrives from the Jetson, or the
+// transmitter is ready for the next byte going to the Jetson.
+void USART3_IRQHandler(void)
+{
+  uint32_t sr = USART3->SR;
+
+  if (sr & (USART_SR_RXNE | USART_SR_ORE)) {          // a byte arrived (or overran)
+    uint8_t b = (uint8_t)USART3->DR;                   // reading DR clears the flags
+    uint16_t next = (uint16_t)((br_rx_head + 1) % BR_RX_SIZE);
+    if (next != br_rx_tail) { br_rx[br_rx_head] = b; br_rx_head = next; }
+    else br_drops++;
+  }
+
+  if ((USART3->CR1 & USART_CR1_TXEIE) && (sr & USART_SR_TXE)) {   // ready to send
+    __disable_irq();                                   // so the USB ISR can't sneak in between
+    if (br_tx_tail != br_tx_head) {
+      USART3->DR = br_tx[br_tx_tail];
+      br_tx_tail = (uint16_t)((br_tx_tail + 1) % BR_TX_SIZE);
+    } else {
+      USART3->CR1 &= ~USART_CR1_TXEIE;                 // nothing left: stop TX interrupts
+    }
+    __enable_irq();
+  }
+}
+
+// Bytes typed on the Mac -> queue them for the Jetson (called from the USB interrupt)
+static void bridge_from_usb(const uint8_t *buf, uint32_t len)
+{
+  for (uint32_t k = 0; k < len; k++) {
+    uint16_t next = (uint16_t)((br_tx_head + 1) % BR_TX_SIZE);
+    if (next == br_tx_tail) { br_drops++; continue; }
+    br_tx[br_tx_head] = buf[k];
+    br_tx_head = next;
+  }
+  USART3->CR1 |= USART_CR1_TXEIE;   // start (or keep) sending
+}
+
+// Runs inside commsTask forever in bridge mode: Jetson bytes -> USB -> Mac
+static void bridge_loop(void)
+{
+  static uint8_t out[63];   // < 64 so a full USB packet never needs a zero-length packet
+  uint32_t last_blink = HAL_GetTick();
+  for (;;) {
+    osDelay(1);
+    uint32_t now = HAL_GetTick();
+    if (now - last_blink >= 250) {           // steady 2 Hz blink = bridge mode
+      last_blink = now;
+      HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+    }
+    if (hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED) continue;
+    USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
+    if (hcdc == NULL || hcdc->TxState != 0) continue;   // previous USB send still going
+
+    uint16_t n = 0;
+    while (n < sizeof out && br_rx_tail != br_rx_head) {
+      out[n++] = br_rx[br_rx_tail];
+      br_rx_tail = (uint16_t)((br_rx_tail + 1) % BR_RX_SIZE);
+    }
+    if (n) CDC_Transmit_FS(out, n);
+  }
+}
+
+#endif /* BRIDGE_MODE */
+
 // ===================== USB receive -> queue =====================
 
 // Called by the USB code (inside an INTERRUPT) whenever bytes arrive.
@@ -400,6 +511,10 @@ static void grip_update(uint32_t now)
 // commsTask is asleep on that queue and wakes up as soon as a byte lands in it.
 void on_usb_rx(uint8_t *buf, uint32_t len)
 {
+#if BRIDGE_MODE
+  bridge_from_usb(buf, len);   // bridge mode: everything typed goes to the Jetson
+  return;
+#endif
   for (uint32_t k = 0; k < len; k++) {
     if (osMessageQueuePut(rxQueueHandle, &buf[k], 0, 0) != osOK) {
       rx_overflows++;   // queue full: drop the byte
@@ -520,6 +635,9 @@ int main(void)
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_3);    // servo 3
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_4);    // servo 4
   HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_1); // servo 5 (N channel)
+#if BRIDGE_MODE
+  bridge_uart_init();                           // USART3 on the TX/RX pins
+#endif
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -917,6 +1035,9 @@ void StartCommsTask(void *argument)
   /* init code for USB_DEVICE */
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 5 */
+#if BRIDGE_MODE
+  bridge_loop();   // never returns
+#endif
   // COMMS TASK: sleeps until USB bytes arrive in rxQueue, parses packets and keys.
   // Also handles the "link lost" check and the LED (blinks fast when the link is up).
   uint32_t last_blink_ms = HAL_GetTick();
