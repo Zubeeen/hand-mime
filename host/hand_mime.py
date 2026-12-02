@@ -295,6 +295,44 @@ def open_camera(index):
     return cap
 
 
+class LatestFrame:
+    """Reads the camera in a background thread and keeps ONLY the newest frame.
+    Without this, the camera queues up frames while the hand tracker is busy, and the
+    tracker ends up working on pictures that are several frames old (= lag)."""
+
+    def __init__(self, cap):
+        self.cap = cap
+        self.frame = None
+        self.ok = True
+        self.cond = threading.Condition()
+        self.running = True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while self.running:
+            ok, f = self.cap.read()
+            with self.cond:
+                self.ok, self.frame = ok, f
+                self.cond.notify_all()
+            if not ok:
+                break
+
+    def read(self):
+        """Wait for a frame newer than the last one we handed out, then return it."""
+        with self.cond:
+            while self.frame is None and self.ok:
+                self.cond.wait(timeout=1.0)
+            f, self.frame = self.frame, None
+            return (f is not None), f
+
+    def isOpened(self):
+        return self.cap.isOpened()
+
+    def release(self):
+        self.running = False
+        self.cap.release()
+
+
 # ---------------------------------------------------------------- browser preview
 
 PAGE = """<!doctype html><html><head><meta name=viewport content="width=device-width">
@@ -454,6 +492,8 @@ def parse_args():
     ap.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
     ap.add_argument("--web-port", type=int, default=8080, help="browser preview port")
     ap.add_argument("--no-web", action="store_true", help="turn off the browser preview")
+    ap.add_argument("--hands", type=int, default=1,
+                    help="hands to look for (1 = fastest; 2 = a hand outside the box can't hide yours)")
     return ap.parse_args()
 
 
@@ -482,14 +522,15 @@ def main():
     options = vision.HandLandmarkerOptions(
         base_options=mp_python.BaseOptions(model_asset_path=MODEL_PATH),
         running_mode=vision.RunningMode.VIDEO,
-        num_hands=2,   # look for 2 so a hand outside the box can't hide yours
+        num_hands=args.hands,   # 1 = fast: after finding a hand it only tracks it.
+                                # 2 = slower: keeps re-scanning the whole picture for a 2nd hand
         min_hand_detection_confidence=0.5,
         min_hand_presence_confidence=0.5,
         min_tracking_confidence=0.5,
     )
     landmarker = vision.HandLandmarker.create_from_options(options)
 
-    cap = open_camera(args.camera)
+    cap = LatestFrame(open_camera(args.camera))   # always work on the newest frame
     if not cap.isOpened():
         sys.exit("Could not open the webcam. On a Mac, allow camera access for Terminal in "
                  "System Settings > Privacy & Security > Camera. On the Jetson, check that "
