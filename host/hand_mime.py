@@ -6,10 +6,16 @@ Webcam -> MediaPipe Hand Landmarker -> finger curl (0-100 %) -> USB packet -> ST
 Packet (same as wave_test.py):  0xAA 0x55 thumb index middle ring pinky checksum
 
 Run:
-    python hand_mime.py              # webcam + robot hand
+    python hand_mime.py              # webcam + robot hand, with a video window
     python hand_mime.py --no-serial  # webcam only (test tracking without the board)
+    python hand_mime.py --headless   # no window (Jetson): watch & calibrate in a browser at
+                                     #   http://<this-computer>:8080
+Options:
+    --port PATH     serial port (default: auto - /dev/hand-mime, /dev/ttyACM*, /dev/tty.usbmodem*)
+    --camera N      camera index (default 0)
+    --web-port N    browser preview port (default 8080), --no-web to turn it off
 
-Keys (click the video window first):
+Keys (click the video window first, or use the buttons on the browser page):
     o  = calibrate OPEN   (hold your hand flat and open, fingers spread, then press o)
     c  = calibrate CLOSED (make a fist, then press c)
     a  = auto-learn on/off (learns your range from normal movement; on by default)
@@ -26,14 +32,20 @@ saved to calibration.json, so it keeps improving across sessions.
 Close any `screen` session first - only one program can use the serial port.
 """
 
+import argparse
 import glob
 import json
 import math
 import os
+import platform
+import signal
 import sys
+import threading
 import time
 import urllib.request
 from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
@@ -213,13 +225,167 @@ def make_packet(pcts):
     return b"\xAA\x55" + data + bytes([sum(data) & 0xFF])
 
 
-def open_serial():
+def find_port(port_arg=None):
+    """Explicit --port, else the udev alias, else Linux ttyACM*, else Mac usbmodem*."""
+    if port_arg:
+        return port_arg
+    candidates = (["/dev/hand-mime"] if os.path.exists("/dev/hand-mime") else []) + \
+        sorted(glob.glob("/dev/ttyACM*")) + sorted(glob.glob("/dev/tty.usbmodem*"))
+    return candidates[0] if candidates else None
+
+
+def open_serial(port_arg=None, quiet=False):
+    """Open the STM32's serial port. Returns None if it isn't there (caller retries)."""
     import serial  # pip install pyserial
-    ports = glob.glob("/dev/tty.usbmodem*")
-    if not ports:
-        sys.exit("No /dev/tty.usbmodem* found. Plug in the Feather, or run with --no-serial.")
-    print(f"Serial: {ports[0]}")
-    return serial.Serial(ports[0], 115200, timeout=0)
+    port = find_port(port_arg)
+    if not port:
+        if not quiet:
+            print("No serial port found yet (is the Feather plugged in?) - will keep trying.")
+        return None
+    try:
+        ser = serial.Serial(port, 115200, timeout=0, write_timeout=0.1)
+        print(f"Serial: {port}")
+        return ser
+    except Exception as e:
+        if not quiet:
+            print(f"Could not open {port}: {e} - will keep trying.")
+        return None
+
+
+def _configure(cap):
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)    # smaller frames = faster tracking, less lag
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap.set(cv2.CAP_PROP_FPS, 30)
+
+
+def _looks_black(cap, frames=20):
+    """Read a few frames (lets auto-exposure settle) and check the picture isn't all black."""
+    f = None
+    for _ in range(frames):
+        ok, f = cap.read()
+        if not ok:
+            return True
+    return f is None or float(f.mean()) < 5.0
+
+
+def open_camera(index):
+    """Open the webcam. On Linux (Jetson) try V4L2 + MJPG first (fastest on USB webcams).
+    Some webcams send black frames in MJPG mode, so if the picture is black, fall back to
+    the camera's default format."""
+    if platform.system() != "Linux":
+        cap = cv2.VideoCapture(index)
+        _configure(cap)
+        return cap
+
+    cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    _configure(cap)
+    if cap.isOpened() and not _looks_black(cap):
+        print("Camera: MJPG mode")
+        return cap
+
+    print("Camera: MJPG picture is black - switching to the default format")
+    cap.release()
+    cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
+    _configure(cap)
+    if _looks_black(cap):
+        print("Camera: picture is still black - is the lens shutter open?")
+    else:
+        print("Camera: default format")
+    return cap
+
+
+# ---------------------------------------------------------------- browser preview
+
+PAGE = """<!doctype html><html><head><meta name=viewport content="width=device-width">
+<title>Hand Mime</title><style>
+body{font-family:sans-serif;background:#111;color:#eee;text-align:center;margin:0;padding:12px}
+img{max-width:100%;border-radius:8px}
+button{font-size:16px;margin:6px;padding:10px 14px;border-radius:8px;border:0;cursor:pointer}
+</style></head><body>
+<img src="/stream"><div>
+<button onclick="k('o')">Calibrate OPEN (o)</button>
+<button onclick="k('c')">Calibrate FIST (c)</button>
+<button onclick="k('a')">Auto-learn on/off (a)</button>
+<button onclick="k('d')">Debug numbers (d)</button>
+<button onclick="k('r')">Reset calibration (r)</button></div>
+<script>function k(c){fetch('/cmd?k='+c)}</script></body></html>"""
+
+
+class Preview:
+    """Tiny web server: live MJPEG video + buttons that send the same keys as the window."""
+
+    def __init__(self, port):
+        self.jpeg = None
+        self.lock = threading.Lock()
+        self.new_frame = threading.Condition(self.lock)
+        self.keys = deque()
+        self.viewers = 0
+        preview = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):   # keep the terminal quiet
+                pass
+
+            def do_GET(self):
+                url = urlparse(self.path)
+                if url.path == "/":
+                    body = PAGE.encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif url.path == "/cmd":
+                    k = parse_qs(url.query).get("k", [""])[0][:1]
+                    if k:
+                        preview.keys.append(k)
+                    self.send_response(204)
+                    self.end_headers()
+                elif url.path == "/stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.end_headers()
+                    with preview.lock:
+                        preview.viewers += 1
+                    try:
+                        while True:
+                            with preview.lock:
+                                preview.new_frame.wait(timeout=2.0)
+                                jpg = preview.jpeg
+                            if jpg is None:
+                                continue
+                            self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
+                                             b"Content-Length: " + str(len(jpg)).encode() +
+                                             b"\r\n\r\n" + jpg + b"\r\n")
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    finally:
+                        with preview.lock:
+                            preview.viewers -= 1
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        self.server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def publish(self, frame):
+        """Encode a frame for viewers (skipped entirely when nobody is watching)."""
+        if self.viewers == 0:
+            return
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        if ok:
+            with self.lock:
+                self.jpeg = buf.tobytes()
+                self.new_frame.notify_all()
+
+    def pop_key(self):
+        return self.keys.popleft() if self.keys else None
+
+    def close(self):
+        self.server.shutdown()
 
 
 def palm_center(landmarks):
@@ -280,11 +446,38 @@ def draw(frame, landmarks, pcts, status, curls=None, open_deg=None, closed_deg=N
 
 # ---------------------------------------------------------------- main
 
+def parse_args():
+    ap = argparse.ArgumentParser(description="Hand Mime: webcam -> robot hand")
+    ap.add_argument("--no-serial", action="store_true", help="don't talk to the STM32")
+    ap.add_argument("--headless", action="store_true", help="no video window (use the browser)")
+    ap.add_argument("--port", default=None, help="serial port (default: auto)")
+    ap.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    ap.add_argument("--web-port", type=int, default=8080, help="browser preview port")
+    ap.add_argument("--no-web", action="store_true", help="turn off the browser preview")
+    return ap.parse_args()
+
+
+def _stop(*_):
+    raise KeyboardInterrupt   # lets systemd's stop signal save calibration cleanly
+
+
 def main():
-    use_serial = "--no-serial" not in sys.argv
+    args = parse_args()
+    use_serial = not args.no_serial
+    signal.signal(signal.SIGTERM, _stop)
     ensure_model()
     open_deg, closed_deg = load_calibration()
-    ser = open_serial() if use_serial else None
+    ser = open_serial(args.port) if use_serial else None
+    last_serial_try = time.monotonic()
+
+    preview = None
+    if not args.no_web:
+        try:
+            preview = Preview(args.web_port)
+            print(f"Browser preview: http://localhost:{args.web_port}  "
+                  f"(from another computer: http://<this machine's IP>:{args.web_port})")
+        except OSError as e:
+            print(f"Browser preview off (port {args.web_port} busy?): {e}")
 
     options = vision.HandLandmarkerOptions(
         base_options=mp_python.BaseOptions(model_asset_path=MODEL_PATH),
@@ -296,13 +489,11 @@ def main():
     )
     landmarker = vision.HandLandmarker.create_from_options(options)
 
-    cap = cv2.VideoCapture(0)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)    # smaller frames = faster tracking, less lag
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    cap.set(cv2.CAP_PROP_FPS, 30)
+    cap = open_camera(args.camera)
     if not cap.isOpened():
         sys.exit("Could not open the webcam. On a Mac, allow camera access for Terminal in "
-                 "System Settings > Privacy & Security > Camera, then try again.")
+                 "System Settings > Privacy & Security > Camera. On the Jetson, check that "
+                 "`ls /dev/video*` shows the camera, then try again.")
 
     smoothed = None
     filters = [OneEuro() for _ in NAMES]
@@ -316,7 +507,9 @@ def main():
     frames_in_box = 0
     unsaved = False
     last_save = time.monotonic()
-    print("Running. Click the video window, then press q to quit.")
+    fps_frames, fps_t0 = 0, time.monotonic()
+    print("Running. " + ("Ctrl+C to quit." if args.headless
+                         else "Click the video window, then press q to quit."))
 
     try:
         while True:
@@ -324,6 +517,17 @@ def main():
             if not ok:
                 print("Camera frame failed.")
                 break
+
+            # Frame rate report every 5 s (useful on the Jetson)
+            fps_frames += 1
+            if time.monotonic() - fps_t0 >= 5.0:
+                print(f"[vision] {fps_frames / (time.monotonic() - fps_t0):.1f} fps")
+                fps_frames, fps_t0 = 0, time.monotonic()
+
+            # Serial unplugged or not there yet? Try to (re)connect every 2 s
+            if use_serial and ser is None and time.monotonic() - last_serial_try > 2.0:
+                ser = open_serial(args.port, quiet=True)
+                last_serial_try = time.monotonic()
             frame = cv2.flip(frame, 1)  # mirror view, feels natural
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -363,13 +567,23 @@ def main():
 
                 now = time.monotonic()
                 if ser and now - last_send >= 1.0 / SEND_HZ:
-                    ser.write(make_packet(smoothed))
+                    try:
+                        ser.write(make_packet(smoothed))
+                    except Exception as e:
+                        print(f"Serial write failed ({e}) - reconnecting.")
+                        ser.close()
+                        ser = None
                     last_send = now
             # (no hand in the box -> nothing sent -> board holds position after 'link lost')
             draw_box(frame, chosen is not None)
 
             if ser:
-                incoming = ser.read(512)
+                try:
+                    incoming = ser.read(512)
+                except Exception:
+                    incoming = b""
+                    ser.close()
+                    ser = None
                 if incoming:
                     print(incoming.decode(errors="ignore"), end="", flush=True)
 
@@ -384,9 +598,18 @@ def main():
             draw(frame, landmarks2d, smoothed if landmarks2d else None,
                  f"{status}   |   {learn_txt}",
                  last_curls if (show_debug and landmarks2d) else None, open_deg, closed_deg)
-            cv2.imshow("Hand Mime", frame)
+            if preview:
+                preview.publish(frame)
 
-            key = cv2.waitKey(1) & 0xFF
+            key = -1
+            if not args.headless:
+                cv2.imshow("Hand Mime", frame)
+                key = cv2.waitKey(1) & 0xFF
+            if preview:
+                web_key = preview.pop_key()
+                if web_key:
+                    key = ord(web_key)
+
             if key == ord("q"):
                 break
             elif key == ord("o") and last_curls:
@@ -412,14 +635,19 @@ def main():
                 if os.path.exists(CALIB_PATH):
                     os.remove(CALIB_PATH)
                 status = "Calibration reset to defaults"
+    except KeyboardInterrupt:
+        print("\nStopping.")
     finally:
         if unsaved:
             save_calibration(open_deg, closed_deg)
             print("Saved learned calibration:",
                   {k: (round(open_deg[k]), round(closed_deg[k])) for k in NAMES})
         cap.release()
-        cv2.destroyAllWindows()
+        if not args.headless:
+            cv2.destroyAllWindows()
         landmarker.close()
+        if preview:
+            preview.close()
         if ser:
             ser.close()
 
