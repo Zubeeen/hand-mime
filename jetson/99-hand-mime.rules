@@ -1,0 +1,3 @@
+# Give the STM32 Feather (USB CDC, ST's default VID/PID 0483:5740) a fixed name: /dev/hand-mime
+# and let normal users open it.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", SYMLINK+="hand-mime", MODE="0666"

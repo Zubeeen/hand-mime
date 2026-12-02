@@ -30,9 +30,10 @@ PHASE_STEP = 0.7      # delay between neighbouring fingers (radians)
 def find_port():
     if len(sys.argv) > 1:
         return sys.argv[1]
-    ports = glob.glob("/dev/tty.usbmodem*")
+    ports = (glob.glob("/dev/hand-mime") + sorted(glob.glob("/dev/ttyACM*"))
+             + glob.glob("/dev/tty.usbmodem*"))   # Jetson/Linux first, then Mac
     if not ports:
-        sys.exit("No /dev/tty.usbmodem* found. Is the Feather plugged in?")
+        sys.exit("No serial port found. Is the Feather plugged in?")
     return ports[0]
 
 
