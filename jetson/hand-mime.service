@@ -1,0 +1,16 @@
+[Unit]
+Description=Hand Mime - webcam to robot hand
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__HOST__
+ExecStart=__VENV__/bin/python __HOST__/hand_mime.py --headless
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
